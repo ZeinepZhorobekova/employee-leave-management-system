@@ -1,4 +1,6 @@
-
+import Analytics from "./Analytics";
+import LeaveResults from "./LeaveResults";
+import EmployeeManagement from "./EmployeeManagement";
 import Login from "./Login";
 import { useEffect, useState } from "react";
 import "./App.css";
@@ -25,7 +27,10 @@ function Dashboard({ user }) {
   const [updating, setUpdating] = useState(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
-
+  const [showRejectModal, setShowRejectModal] = useState(false);
+  const [selectedLeave, setSelectedLeave] = useState(null);
+  const [rejectionReason, setRejectionReason] = useState("");
+  const [showNotification, setShowNotification] = useState(false);
   const isEmployee = user.role === "Employee";
   const isManager = user.role === "Manager";
   const isAdmin = user.role === "Admin";
@@ -58,6 +63,20 @@ function Dashboard({ user }) {
   useEffect(() => {
     fetchLeaves();
   }, []);
+
+  useEffect(() => {
+  if (isEmployee && !loading && !error) {
+    const completed = leaves.filter(
+      (leave) =>
+        leave.employee === user.name &&
+        ["Approved", "Rejected"].includes(leave.status)
+    );
+
+    if (completed.length > 0) {
+      setShowNotification(true);
+    }
+  }
+}, [loading, error, leaves]);
 
   async function submitLeave(event) {
     event.preventDefault();
@@ -111,36 +130,61 @@ function Dashboard({ user }) {
     }
   }
 
-  async function updateLeaveStatus(id, status) {
-    if (!isManager) return;
 
-    try {
-      setUpdating(id);
+async function updateLeaveStatus(id, status, reason = "") {
+  if (!isManager) return;
 
-      const response = await fetch(
-        `${API_URL}/api/leaves/${id}/status`,
-        {
-          method: "PUT",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ status }),
-        }
-      );
-
-      const result = await response.json();
-
-      if (!response.ok || result.success === false) {
-        throw new Error(result.message || "Update failed.");
-      }
-
-      await fetchLeaves();
-
-      alert(`Leave request ${status.toLowerCase()} successfully!`);
-    } catch (err) {
-      alert(err.message);
-    } finally {
-      setUpdating(null);
-    }
+  if (status === "Rejected" && !reason.trim()) {
+    alert("Please enter a rejection reason.");
+    return;
   }
+
+  try {
+    setUpdating(id);
+
+    const response = await fetch(
+      `${API_URL}/api/leaves/${id}/status`,
+      {
+        method: "PUT",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          status,
+          rejection_reason:
+            status === "Rejected"
+              ? reason.trim()
+              : null
+        })
+      }
+    );
+
+    const result = await response.json().catch(() => {
+      throw new Error(
+        `Invalid backend response (HTTP ${response.status})`
+      );
+    });
+
+    if (!response.ok || !result.success) {
+      throw new Error(result.message || "Update failed.");
+    }
+
+    setShowRejectModal(false);
+    setSelectedLeave(null);
+    setRejectionReason("");
+
+    await fetchLeaves();
+
+    alert(
+      `Leave request ${status.toLowerCase()} successfully!`
+    );
+
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    setUpdating(null);
+  }
+}
+
+
 
   const visibleLeaves = isEmployee
     ? leaves.filter((leave) => leave.employee === user.name)
@@ -190,7 +234,7 @@ function Dashboard({ user }) {
       ? ["My Leave Requests", "Leave Balance"]
       : []),
     ...(isManager ? ["Leave Approvals"] : []),
-    ...(isAdmin ? ["Leave Records"] : []),
+    ...(isAdmin ? ["Leave Records", "Employee Management"] : []),
     "Profile",
   ];
 
@@ -282,14 +326,15 @@ function Dashboard({ user }) {
                   <th>End Date</th>
                   <th>Days</th>
                   <th>Status</th>
-                  {isManager && <th>Actions</th>}
+<th>Rejection Reason</th>
+{isManager && <th>Actions</th>}
                 </tr>
               </thead>
 
               <tbody>
                 {filteredLeaves.length === 0 && (
                   <tr>
-                    <td colSpan={isManager ? 7 : 6}>
+                    <td colSpan={isManager ? 8 : 7}>
                       No leave requests found.
                     </td>
                   </tr>
@@ -310,7 +355,11 @@ function Dashboard({ user }) {
                         {leave.status}
                       </span>
                     </td>
-
+<td>
+  {leave.status === "Rejected"
+    ? leave.rejection_reason || "Not provided"
+    : "—"}
+</td>
                     {isManager && (
                       <td>
                         {leave.status === "Pending" ? (
@@ -344,12 +393,11 @@ function Dashboard({ user }) {
                                 background: "#dc2626",
                                 padding: "8px 12px",
                               }}
-                              onClick={() =>
-                                updateLeaveStatus(
-                                  leave.id,
-                                  "Rejected"
-                                )
-                              }
+                              onClick={() => {
+  setSelectedLeave(leave.id);
+  setRejectionReason("");
+  setShowRejectModal(true);
+}}
                             >
                               Reject
                             </button>
@@ -517,6 +565,58 @@ function Dashboard({ user }) {
               </section>
 
               {renderLeaveTable()}
+              {isEmployee && !loading && !error && (
+  <section className="table-section">
+    <h2>🔔 Notifications</h2>
+
+    {visibleLeaves.filter(
+      leave => leave.status !== "Pending"
+    ).length === 0 && (
+      <p>No notifications available.</p>
+    )}
+
+    {visibleLeaves
+      .filter(leave =>
+        ["Approved", "Rejected"].includes(leave.status)
+      )
+      .map(leave => (
+        <div
+          key={leave.id}
+          style={{
+            padding: "15px",
+            marginBottom: "12px",
+            borderRadius: "8px",
+            background:
+              leave.status === "Rejected"
+                ? "#fee2e2"
+                : "#dcfce7",
+            color: "#172033"
+          }}
+        >
+          <strong>
+            Leave Request {leave.status}
+          </strong>
+
+          <p>
+            Your {leave.type} request has been{" "}
+            {leave.status.toLowerCase()}.
+          </p>
+
+          <p>
+            {leave.start} to {leave.end}
+          </p>
+
+          {leave.status === "Rejected" && (
+            <p>
+              <strong>Reason: </strong>
+              {leave.rejection_reason ||
+                "No reason provided"}
+            </p>
+          )}
+        </div>
+      ))}
+  </section>
+)}
             </>
           )}
 
@@ -623,7 +723,14 @@ function Dashboard({ user }) {
             {renderLeaveTable()}
           </>
         )}
+{/* EMPLOYEE MANAGEMENT PAGE */}
 
+{activePage === "Employee Management" && isAdmin && (
+  <EmployeeManagement
+    apiUrl={API_URL}
+    getAuthHeaders={getAuthHeaders}
+  />
+)}
         {/* PROFILE PAGE */}
 
         {activePage === "Profile" && (
@@ -673,8 +780,127 @@ function Dashboard({ user }) {
           </section>
         )}
 
-        {/* APPLY FOR LEAVE FORM */}
+{/* EMPLOYEE NOTIFICATION POPUP */}
 
+{showNotification && isEmployee && (
+  <div className="modal">
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        setShowNotification(false);
+      }}
+    >
+      <h2>🔔 Leave Notifications</h2>
+
+      <p>You have updates on your leave requests.</p>
+
+      {visibleLeaves
+        .filter((leave) =>
+          ["Approved", "Rejected"].includes(leave.status)
+        )
+        .map((leave) => (
+          <div
+            key={leave.id}
+            style={{
+              padding: "15px",
+              marginBottom: "12px",
+              borderRadius: "8px",
+              background:
+                leave.status === "Rejected"
+                  ? "#fee2e2"
+                  : "#dcfce7",
+              color:
+                leave.status === "Rejected"
+                  ? "#991b1b"
+                  : "#166534"
+            }}
+          >
+            <strong>
+              Leave Request {leave.status}
+            </strong>
+
+            <p>{leave.type}</p>
+
+            <p>
+              {leave.start} to {leave.end}
+            </p>
+
+            {leave.status === "Rejected" && (
+              <p>
+                <strong>Reason: </strong>
+                {leave.rejection_reason ||
+                  "No reason provided"}
+              </p>
+            )}
+          </div>
+        ))}
+
+      <button type="submit">
+        Close Notifications
+      </button>
+    </form>
+  </div>
+)}
+
+        {/* APPLY FOR LEAVE FORM */}
+{showRejectModal && isManager && (
+  <div className="modal">
+    <form onSubmit={(e) => {
+      e.preventDefault();
+      updateLeaveStatus(
+        selectedLeave,
+        "Rejected",
+        rejectionReason
+      );
+    }}>
+      <h2>Reject Leave Request</h2>
+
+      <label>Reason for Rejection</label>
+
+      <textarea
+        value={rejectionReason}
+        onChange={(e) =>
+          setRejectionReason(e.target.value)
+        }
+        placeholder="Enter rejection reason..."
+        rows={5}
+        maxLength={1000}
+        required
+        style={{
+          width: "100%",
+          padding: "12px",
+          boxSizing: "border-box",
+          border: "1px solid #cbd5e1",
+          borderRadius: "8px"
+        }}
+      />
+
+      <button
+        type="submit"
+        disabled={
+          !rejectionReason.trim() ||
+          updating !== null
+        }
+        style={{ background: "#dc2626" }}
+      >
+        Confirm Rejection
+      </button>
+
+      <button
+        type="button"
+        className="cancel"
+        disabled={updating !== null}
+        onClick={() => {
+          setShowRejectModal(false);
+          setSelectedLeave(null);
+          setRejectionReason("");
+        }}
+      >
+        Cancel
+      </button>
+    </form>
+  </div>
+)}
         {showForm && isEmployee && (
           <div className="modal">
             <form onSubmit={submitLeave}>

@@ -13,6 +13,53 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 5000;
 
+// Verify user identity and role
+async function authenticate(req, res, next) {
+  const token = req.headers.authorization?.match(
+    /^Bearer (.+)$/
+  )?.[1];
+
+  if (!token) {
+    return res.status(401).json({
+      message: "Authentication required"
+    });
+  }
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    const [users] = await db.execute(
+      "SELECT id, name, email, role FROM users WHERE id = ?",
+      [decoded.id]
+    );
+
+    if (!users.length) {
+      return res.status(401).json({
+        message: "Account not found"
+      });
+    }
+
+    req.user = users[0];
+    next();
+  } catch (error) {
+    return res.status(401).json({
+      message: "Invalid or expired session"
+    });
+  }
+}
+
+// Role-based access control
+function authorize(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({
+        message: "Access denied"
+      });
+    }
+
+    next();
+  };
+}
 // Home route
 app.get("/", (req, res) => {
   res.send("Employee Leave Management System API is running!");
@@ -38,13 +85,17 @@ app.get("/api/health", async (req, res) => {
 });
 
 // Get all leave requests from MySQL
-app.get("/api/leaves", async (req, res) => {
+  app.get(
+  "/api/leaves",
+  authenticate,
+  authorize("Employee", "Manager", "Admin"),
+  async (req, res) => {
   try {
     const [rows] = await db.query(`
       SELECT id, employee, type,
       DATE_FORMAT(start_date, '%Y-%m-%d') AS start,
       DATE_FORMAT(end_date, '%Y-%m-%d') AS end,
-      days, status
+      days, status, rejection_reason
       FROM leave_requests
       ORDER BY id DESC
     `);
@@ -65,9 +116,15 @@ app.get("/api/leaves", async (req, res) => {
 });
 
 // Submit a leave request to MySQL
-app.post("/api/leaves", async (req, res) => {
+
+app.post(
+  "/api/leaves",
+  authenticate,
+  authorize("Employee"),
+  async (req, res) => {
   try {
-    const { employee, type, start, end } = req.body;
+    const { type, start, end } = req.body;
+const employee = req.user.name;
 
     if (!employee || !type || !start || !end) {
       return res.status(400).json({
@@ -128,9 +185,6 @@ app.post("/api/leaves", async (req, res) => {
 });
 
 // Start server
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
-});
 
 app.post("/api/login", async (req, res) => {
   try {
@@ -182,10 +236,15 @@ app.post("/api/login", async (req, res) => {
   }
 });
 // Approve or reject a leave request
-app.put("/api/leaves/:id/status", async (req, res) => {
+
+app.put(
+  "/api/leaves/:id/status",
+  authenticate,
+  authorize("Manager"),
+  async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, rejection_reason } = req.body;
 
     if (!["Approved", "Rejected"].includes(status)) {
       return res.status(400).json({
@@ -194,11 +253,31 @@ app.put("/api/leaves/:id/status", async (req, res) => {
       });
     }
 
+    if (
+      status === "Rejected" &&
+      (
+        typeof rejection_reason !== "string" ||
+        !rejection_reason.trim() ||
+        rejection_reason.trim().length > 1000
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid rejection reason.",
+      });
+    }
+
     const [result] = await db.execute(
       `UPDATE leave_requests
-       SET status = ?
+       SET status = ?, rejection_reason = ?
        WHERE id = ? AND status = 'Pending'`,
-      [status, id]
+      [
+        status,
+        status === "Rejected"
+          ? rejection_reason.trim()
+          : null,
+        id
+      ]
     );
 
     if (result.affectedRows === 0) {
@@ -219,6 +298,138 @@ app.put("/api/leaves/:id/status", async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Failed to update leave status.",
+    });
+  }
+});
+// Admin account management authorization
+async function adminOnly(req, res, next) {
+  try {
+    const token = req.headers.authorization?.split(" ")[1];
+
+    if (!token) {
+      return res.status(401).json({
+        message: "Login required"
+      });
+    }
+
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    const [users] = await db.execute(
+      "SELECT role FROM users WHERE id = ?",
+      [decoded.id]
+    );
+
+    if (users[0]?.role !== "Admin") {
+      return res.status(403).json({
+        message: "Admin access required"
+      });
+    }
+
+    next();
+  } catch (error) {
+    res.status(401).json({
+      message: "Unable to authorize request"
+    });
+  }
+}
+
+// View employee accounts
+app.get("/api/employees", adminOnly, async (req, res) => {
+  try {
+    const [rows] = await db.query(
+      "SELECT id, name, email, role FROM users ORDER BY id"
+    );
+
+    res.json({ success: true, data: rows });
+  } catch (error) {
+    res.status(500).json({
+      message: "Unable to load employees"
+    });
+  }
+});
+
+// Add employee account
+app.post("/api/employees", adminOnly, async (req, res) => {
+  try {
+    const { name, email, password } = req.body;
+
+    if (
+      typeof name !== "string" || !name.trim() ||
+      typeof email !== "string" || !email.includes("@") ||
+      typeof password !== "string" || password.length < 8
+    ) {
+      return res.status(400).json({
+        message: "Valid name, email and password required"
+      });
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+
+    await db.execute(
+      `INSERT INTO users (name, email, password_hash, role)
+       VALUES (?, ?, ?, 'Employee')`,
+      [name.trim(), email.trim().toLowerCase(), hash]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Employee added successfully"
+    });
+  } catch (error) {
+    res.status(500).json({
+      message: "Unable to add employee"
+    });
+  }
+});
+
+// Edit employee email
+app.put("/api/employees/:id", adminOnly, async (req, res) => {
+  try {
+    const { email } = req.body;
+
+    if (typeof email !== "string" || !email.includes("@")) {
+      return res.status(400).json({
+        message: "Valid email required"
+      });
+    }
+
+    const [result] = await db.execute(
+      "UPDATE users SET email = ? WHERE id = ? AND role = 'Employee'",
+      [email.trim().toLowerCase(), req.params.id]
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({
+        message: "Employee not found"
+      });
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({
+      message: "Unable to update employee"
+    });
+  }
+});
+
+// Delete employee account
+app.delete("/api/employees/:id", adminOnly, async (req, res) => {
+  try {
+    const [result] = await db.execute(
+      "DELETE FROM users WHERE id = ? AND role = 'Employee'",
+      [req.params.id]
+    );
+
+    if (!result.affectedRows) {
+      return res.status(404).json({
+        message: "Employee not found"
+      });
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({
+      message: "Unable to delete employee"
     });
   }
 });
